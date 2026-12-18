@@ -5,7 +5,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from html import escape
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
 from google import genai
@@ -15,6 +15,10 @@ from backend.database import (
     criar_utilizador,
     obter_utilizador_por_email,
     confirmar_email,
+    autenticar_utilizador,
+    criar_sessao,
+    obter_sessao,
+    terminar_sessao,
 )
 
 from backend.supabase_client import obter_cliente_supabase
@@ -89,6 +93,11 @@ class RegisterRequest(BaseModel):
     password: str = Field(min_length=6, max_length=128)
     tipo: str = "ALUNO"
     classe: str | None = None
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=128)
 
 
 # ============================================================
@@ -523,6 +532,94 @@ def verify_email(token: str):
         "message": "Email confirmado com sucesso.",
         "email": dados["email"],
     }
+
+
+def obter_utilizador_autenticado(authorization: str | None):
+    if not authorization:
+        raise HTTPException(
+            status_code=401,
+            detail="Sessão de utilizador necessária.",
+        )
+
+    esquema, _, token = authorization.partition(" ")
+    if esquema.lower() != "bearer" or not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Token de acesso inválido.",
+        )
+
+    sessao = obter_sessao(token.strip())
+    if not sessao:
+        raise HTTPException(
+            status_code=401,
+            detail="Sessão inválida ou expirada.",
+        )
+
+    try:
+        expira = datetime.fromisoformat(sessao["expira_em"])
+        if expira.tzinfo is None:
+            expira = expira.replace(tzinfo=timezone.utc)
+        if expira <= datetime.now(timezone.utc):
+            raise HTTPException(
+                status_code=401,
+                detail="Sessão expirada.",
+            )
+    except ValueError:
+        raise HTTPException(
+            status_code=401,
+            detail="Sessão inválida.",
+        )
+
+    if not sessao["ativo"] or not sessao["email_confirmado"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Conta inativa ou email não confirmado.",
+        )
+
+    return sessao
+
+
+@app.post("/login")
+def login(request: LoginRequest):
+    email = str(request.email).strip().lower()
+    utilizador = autenticar_utilizador(email, request.password)
+
+    if not utilizador:
+        raise HTTPException(
+            status_code=401,
+            detail="Email, senha ou conta inválida.",
+        )
+
+    if not utilizador["email_confirmado"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Confirma primeiro o teu email.",
+        )
+
+    token = secrets.token_urlsafe(48)
+    expira = datetime.now(timezone.utc) + timedelta(days=30)
+    criar_sessao(utilizador["id"], token, expira.isoformat())
+
+    return {
+        "status": "ok",
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": expira.isoformat(),
+        "utilizador": utilizador,
+    }
+
+
+@app.post("/logout")
+def logout(authorization: str | None = Header(default=None)):
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Sessão necessária.")
+
+    esquema, _, token = authorization.partition(" ")
+    if esquema.lower() != "bearer" or not token:
+        raise HTTPException(status_code=401, detail="Token inválido.")
+
+    terminar_sessao(token.strip())
+    return {"status": "ok"}
 
 
 # ============================================================

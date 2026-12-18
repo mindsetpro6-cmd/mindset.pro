@@ -29,6 +29,16 @@ def criar_tabelas():
         )
     """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS sessoes (
+            token TEXT PRIMARY KEY,
+            utilizador_id INTEGER NOT NULL,
+            criado_em TEXT DEFAULT CURRENT_TIMESTAMP,
+            expira_em TEXT NOT NULL,
+            FOREIGN KEY (utilizador_id) REFERENCES utilizadores(id)
+        )
+    """)
+
     conn.commit()
     conn.close()
 
@@ -190,6 +200,107 @@ def confirmar_email(email):
     alterados = cursor.rowcount
     conn.close()
 
+    return alterados > 0
+
+
+def criar_sessao(utilizador_id, token, expira_em):
+    criar_tabelas()
+
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute(
+        "DELETE FROM sessoes WHERE utilizador_id = ?",
+        (utilizador_id,)
+    )
+    cursor.execute(
+        """
+        INSERT INTO sessoes (token, utilizador_id, expira_em)
+        VALUES (?, ?, ?)
+        """,
+        (
+            token,
+            utilizador_id,
+            expira_em,
+        )
+    )
+    conn.commit()
+    conn.close()
+
+
+def obter_sessao(token):
+    criar_tabelas()
+
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT
+            u.id,
+            u.nome,
+            u.email,
+            u.tipo,
+            u.classe,
+            u.disciplina,
+            u.ativo,
+            u.email_confirmado,
+            s.expira_em
+        FROM sessoes s
+        JOIN utilizadores u ON u.id = s.utilizador_id
+        WHERE s.token = ?
+        """,
+        (token,)
+    )
+    sessao = cursor.fetchone()
+    conn.close()
+
+    if not sessao:
+        return None
+
+    return {
+        "id": sessao[0],
+        "nome": sessao[1],
+        "email": sessao[2],
+        "tipo": sessao[3],
+        "classe": sessao[4],
+        "disciplina": sessao[5],
+        "ativo": sessao[6],
+        "email_confirmado": sessao[7],
+        "expira_em": sessao[8],
+    }
+
+
+def listar_alunos_confirmados():
+    criar_tabelas()
+
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT DISTINCT lower(trim(email))
+        FROM utilizadores
+        WHERE ativo = 1
+        AND email_confirmado = 1
+        AND tipo LIKE 'ALUNO%'
+        AND email LIKE '%@%'
+        """
+    )
+    emails = [linha[0] for linha in cursor.fetchall()]
+    conn.close()
+    return emails
+
+
+def terminar_sessao(token):
+    criar_tabelas()
+
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute(
+        "DELETE FROM sessoes WHERE token = ?",
+        (token,)
+    )
+    conn.commit()
+    alterados = cursor.rowcount
+    conn.close()
     return alterados > 0
 
 
