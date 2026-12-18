@@ -66,7 +66,7 @@ class BibliotecaAuthorizationTests(unittest.TestCase):
                 datetime.now(timezone.utc) + timedelta(hours=1)
             ).isoformat(),
             "tipo": "PROFESSOR",
-            "email": "professor@escola.mz",
+            "email": "professor@mindset.arcadosaber.mz",
         }
         with patch(
             "backend.biblioteca_routes.obter_sessao",
@@ -76,7 +76,52 @@ class BibliotecaAuthorizationTests(unittest.TestCase):
                 "Bearer token-valido"
             )
 
-        self.assertEqual(resultado["email"], "professor@escola.mz")
+        self.assertEqual(
+            resultado["email"],
+            "professor@mindset.arcadosaber.mz"
+        )
+
+    def test_email_fora_do_dominio_escolar_e_rejeitado(self):
+        sessao = {
+            "ativo": 1,
+            "email_confirmado": 1,
+            "expira_em": (
+                datetime.now(timezone.utc) + timedelta(hours=1)
+            ).isoformat(),
+            "tipo": "ALUNO",
+            "email": "aluno@example.com",
+        }
+        with patch(
+            "backend.biblioteca_routes.obter_sessao",
+            return_value=sessao
+        ):
+            with self.assertRaises(HTTPException) as contexto:
+                utilizador_autenticado("Bearer token-valido")
+
+        self.assertEqual(contexto.exception.status_code, 403)
+
+    def test_email_escolar_confirmado_e_aceite(self):
+        sessao = {
+            "ativo": 1,
+            "email_confirmado": 1,
+            "expira_em": (
+                datetime.now(timezone.utc) + timedelta(hours=1)
+            ).isoformat(),
+            "tipo": "ALUNO",
+            "email": "aluno@mindset.arcadosaber.mz",
+        }
+        with patch(
+            "backend.biblioteca_routes.obter_sessao",
+            return_value=sessao
+        ):
+            resultado = utilizador_autenticado(
+                "Bearer token-valido"
+            )
+
+        self.assertEqual(
+            resultado["email"],
+            "aluno@mindset.arcadosaber.mz"
+        )
 
 
 if __name__ == "__main__":

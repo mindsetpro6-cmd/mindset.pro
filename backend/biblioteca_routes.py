@@ -24,6 +24,7 @@ PAPEL_PUBLICADOR = {
 }
 
 BUCKET_PDFS = os.getenv("SUPABASE_LIBRARY_BUCKET", "biblioteca-pdfs")
+DOMINIO_EMAIL_ESCOLAR = "@mindset.arcadosaber.mz"
 
 
 def utilizador_autenticado(authorization: str | None):
@@ -52,6 +53,13 @@ def utilizador_autenticado(authorization: str | None):
         raise HTTPException(
             status_code=403,
             detail="Conta inativa ou email não confirmado.",
+        )
+
+    email = str(utilizador.get("email", "")).strip().lower()
+    if not email.endswith(DOMINIO_EMAIL_ESCOLAR):
+        raise HTTPException(
+            status_code=403,
+            detail="A Biblioteca requer um email escolar confirmado.",
         )
 
     return utilizador

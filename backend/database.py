@@ -281,7 +281,7 @@ def listar_alunos_confirmados():
         WHERE ativo = 1
         AND email_confirmado = 1
         AND tipo LIKE 'ALUNO%'
-        AND email LIKE '%@%'
+        AND lower(trim(email)) LIKE '%@mindset.arcadosaber.mz'
         """
     )
     emails = [linha[0] for linha in cursor.fetchall()]
