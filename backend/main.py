@@ -1,8 +1,5 @@
 import os
-import secrets
-import base64
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
 from html import escape
 
 from fastapi import FastAPI, HTTPException, Header
@@ -10,18 +7,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
 from google import genai
 
-from backend.database import (
-    criar_tabelas,
-    criar_utilizador,
-    obter_utilizador_por_email,
-    confirmar_email,
-    autenticar_utilizador,
-    criar_sessao,
-    obter_sessao,
+from backend.supabase_client import obter_cliente_supabase
+from backend.auth_service import (
+    ContaJaExiste,
+    EmailNaoConfirmado,
+    ErroAutenticacao,
+    apagar_conta,
+    confirmar_conta,
+    criar_conta,
+    iniciar_sessao,
+    obter_utilizador_por_token,
+    renovar_sessao,
     terminar_sessao,
 )
-
-from backend.supabase_client import obter_cliente_supabase
 
 # NOVO: rotas da Biblioteca
 from backend.biblioteca_routes import router as biblioteca_router
@@ -100,13 +98,8 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
-# ============================================================
-# TOKENS DE CONFIRMAÇÃO
-# ============================================================
-
-verification_tokens = {}
-
-criar_tabelas()
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=1, max_length=4096)
 
 
 # ============================================================
@@ -314,12 +307,18 @@ def health_supabase():
         cliente = obter_cliente_supabase()
 
         buckets = cliente.storage.list_buckets()
+        for tabela in (
+            "mindset_perfis",
+            "mindset_verificacoes_email",
+        ):
+            cliente.table(tabela).select("*", count="exact").limit(0).execute()
 
         return {
             "status": "ok",
             "supabase": "conectado",
             "storage": "acessível",
             "buckets": len(buckets),
+            "autenticacao": "persistente",
         }
 
     except Exception as erro:
@@ -421,36 +420,15 @@ def register(request: RegisterRequest):
             detail="A senha deve ter pelo menos 6 caracteres.",
         )
 
-    if obter_utilizador_por_email(email):
-        raise HTTPException(
-            status_code=400,
-            detail="Este email já está registado.",
-        )
-
-    id_utilizador = criar_utilizador(
-        nome=nome,
-        email=email,
-        password=password,
-        tipo=tipo,
-        classe=classe,
-        email_confirmado=False,
-    )
-
-    if not id_utilizador:
-        raise HTTPException(
-            status_code=400,
-            detail="Não foi possível criar a conta.",
-        )
-
-    token = secrets.token_urlsafe(32)
-
-    verification_tokens[token] = {
-        "name": nome,
-        "email": email,
-        "created_at": datetime.now(timezone.utc),
-    }
-
+    id_utilizador = None
     try:
+        token, id_utilizador = criar_conta(
+            nome=nome,
+            email=email,
+            password=password,
+            tipo=tipo,
+            classe=classe,
+        )
         enviar_email_boas_vindas(
             nome,
             email,
@@ -458,23 +436,20 @@ def register(request: RegisterRequest):
         )
 
     except Exception as erro:
-
-        verification_tokens.pop(token, None)
-
-        from backend.database import conectar
-
-        conn = conectar()
-
-        try:
-            conn.execute(
-                "DELETE FROM utilizadores WHERE id = ?",
-                (id_utilizador,),
-            )
-
-            conn.commit()
-
-        finally:
-            conn.close()
+        if isinstance(erro, ContaJaExiste):
+            raise HTTPException(
+                status_code=409,
+                detail="Este email já está registado.",
+            ) from erro
+        if id_utilizador:
+            try:
+                apagar_conta(id_utilizador)
+            except Exception as erro_eliminar:
+                print(
+                    "ERRO AO ELIMINAR REGISTO INCOMPLETO:",
+                    type(erro_eliminar).__name__,
+                    str(erro_eliminar)[:300],
+                )
 
         print(
             "ERRO REGISTO/EMAIL:",
@@ -483,9 +458,9 @@ def register(request: RegisterRequest):
         )
 
         raise HTTPException(
-            status_code=500,
-            detail="Não foi possível enviar o email de confirmação.",
-        )
+            status_code=503,
+            detail="Não foi possível concluir o registo. Tenta novamente mais tarde.",
+        ) from erro
 
     return {
         "status": "ok",
@@ -500,37 +475,29 @@ def register(request: RegisterRequest):
 
 @app.get("/verify-email")
 def verify_email(token: str):
+    try:
+        utilizador = confirmar_conta(token)
+    except Exception as erro:
+        print(
+            "ERRO CONFIRMAÇÃO EMAIL:",
+            type(erro).__name__,
+            str(erro)[:300],
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível confirmar o email neste momento.",
+        ) from erro
 
-    dados = verification_tokens.get(token)
-
-    if not dados:
+    if not utilizador:
         raise HTTPException(
             status_code=400,
             detail="Link inválido ou expirado.",
         )
 
-    criado = dados["created_at"]
-
-    if (
-        datetime.now(timezone.utc) - criado
-        > timedelta(hours=24)
-    ):
-
-        verification_tokens.pop(token, None)
-
-        raise HTTPException(
-            status_code=400,
-            detail="Link de confirmação expirado.",
-        )
-
-    confirmar_email(dados["email"])
-
-    verification_tokens.pop(token, None)
-
     return {
         "status": "confirmed",
         "message": "Email confirmado com sucesso.",
-        "email": dados["email"],
+        "email": utilizador["email"],
     }
 
 
@@ -548,47 +515,23 @@ def obter_utilizador_autenticado(authorization: str | None):
             detail="Token de acesso inválido.",
         )
 
-    sessao = obter_sessao(token.strip())
-    if not sessao:
-        raise HTTPException(
-            status_code=401,
-            detail="Sessão inválida ou expirada.",
-        )
-
     try:
-        expira = datetime.fromisoformat(sessao["expira_em"])
-        if expira.tzinfo is None:
-            expira = expira.replace(tzinfo=timezone.utc)
-        if expira <= datetime.now(timezone.utc):
-            raise HTTPException(
-                status_code=401,
-                detail="Sessão expirada.",
-            )
-    except ValueError:
+        utilizador = obter_utilizador_por_token(token.strip())
+    except ErroAutenticacao as erro:
         raise HTTPException(
             status_code=401,
-            detail="Sessão inválida.",
+            detail=str(erro),
+        ) from erro
+    except Exception as erro:
+        print(
+            "ERRO AO VALIDAR SESSÃO:",
+            type(erro).__name__,
+            str(erro)[:300],
         )
-
-    if not sessao["ativo"] or not sessao["email_confirmado"]:
         raise HTTPException(
-            status_code=403,
-            detail="Conta inativa ou email não confirmado.",
-        )
-
-    return sessao
-
-
-@app.post("/login")
-def login(request: LoginRequest):
-    email = str(request.email).strip().lower()
-    utilizador = autenticar_utilizador(email, request.password)
-
-    if not utilizador:
-        raise HTTPException(
-            status_code=401,
-            detail="Email, senha ou conta inválida.",
-        )
+            status_code=503,
+            detail="Não foi possível validar a sessão.",
+        ) from erro
 
     if not utilizador["email_confirmado"]:
         raise HTTPException(
@@ -596,17 +539,60 @@ def login(request: LoginRequest):
             detail="Confirma primeiro o teu email.",
         )
 
-    token = secrets.token_urlsafe(48)
-    expira = datetime.now(timezone.utc) + timedelta(days=30)
-    criar_sessao(utilizador["id"], token, expira.isoformat())
+    return utilizador
 
-    return {
-        "status": "ok",
-        "access_token": token,
-        "token_type": "bearer",
-        "expires_at": expira.isoformat(),
-        "utilizador": utilizador,
-    }
+
+@app.post("/login")
+def login(request: LoginRequest):
+    email = str(request.email).strip().lower()
+    try:
+        return iniciar_sessao(email, request.password)
+    except EmailNaoConfirmado as erro:
+        raise HTTPException(
+            status_code=403,
+            detail="Confirma primeiro o teu email.",
+        ) from erro
+    except ErroAutenticacao as erro:
+        raise HTTPException(
+            status_code=401,
+            detail=str(erro),
+        ) from erro
+    except Exception as erro:
+        print(
+            "ERRO DE LOGIN:",
+            type(erro).__name__,
+            str(erro)[:300],
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível iniciar sessão.",
+        ) from erro
+
+
+@app.post("/refresh")
+def refresh(request: RefreshRequest):
+    try:
+        return renovar_sessao(request.refresh_token)
+    except EmailNaoConfirmado as erro:
+        raise HTTPException(
+            status_code=403,
+            detail="Confirma primeiro o teu email.",
+        ) from erro
+    except ErroAutenticacao as erro:
+        raise HTTPException(
+            status_code=401,
+            detail=str(erro),
+        ) from erro
+    except Exception as erro:
+        print(
+            "ERRO AO RENOVAR SESSÃO:",
+            type(erro).__name__,
+            str(erro)[:300],
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível renovar a sessão.",
+        ) from erro
 
 
 @app.post("/logout")
@@ -618,8 +604,19 @@ def logout(authorization: str | None = Header(default=None)):
     if esquema.lower() != "bearer" or not token:
         raise HTTPException(status_code=401, detail="Token inválido.")
 
-    terminar_sessao(token.strip())
+    obter_utilizador_autenticado(authorization)
+    try:
+        terminar_sessao(token.strip())
+    except ErroAutenticacao as erro:
+        raise HTTPException(status_code=503, detail=str(erro)) from erro
     return {"status": "ok"}
+
+
+@app.get("/me")
+def me(authorization: str | None = Header(default=None)):
+    return {
+        "utilizador": obter_utilizador_autenticado(authorization),
+    }
 
 
 # ============================================================

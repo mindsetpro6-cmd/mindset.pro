@@ -78,3 +78,16 @@ on conflict (id) do update set public = false;
 alter table biblioteca_materiais enable row level security;
 alter table biblioteca_documentos enable row level security;
 alter table biblioteca_notificacoes enable row level security;
+
+grant usage on schema public to service_role;
+
+grant select, insert, update, delete on table
+  public.biblioteca_materiais,
+  public.biblioteca_documentos,
+  public.biblioteca_notificacoes,
+  public.biblioteca_livros,
+  public.biblioteca_videos,
+  public.biblioteca_jornal
+to service_role;
+
+grant usage, select on all sequences in schema public to service_role;

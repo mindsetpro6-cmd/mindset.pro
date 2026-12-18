@@ -7,7 +7,11 @@ from fastapi import APIRouter, HTTPException, Query, Header, UploadFile, File, F
 from pypdf import PdfReader
 
 from backend.supabase_client import obter_cliente_supabase
-from backend.database import listar_alunos_confirmados, obter_sessao
+from backend.auth_service import (
+    ErroAutenticacao,
+    listar_alunos_confirmados,
+    obter_utilizador_por_token,
+)
 
 router = APIRouter(
     prefix="/biblioteca",
@@ -35,19 +39,20 @@ def utilizador_autenticado(authorization: str | None):
     if esquema.lower() != "bearer" or not token:
         raise HTTPException(status_code=401, detail="Token inválido.")
 
-    utilizador = obter_sessao(token.strip())
-    if not utilizador:
-        raise HTTPException(status_code=401, detail="Sessão inválida.")
-
     try:
-        expira = datetime.fromisoformat(utilizador["expira_em"])
-        if expira.tzinfo is None:
-            expira = expira.replace(tzinfo=timezone.utc)
-    except ValueError:
-        raise HTTPException(status_code=401, detail="Sessão inválida.")
-
-    if expira <= datetime.now(timezone.utc):
-        raise HTTPException(status_code=401, detail="Sessão expirada.")
+        utilizador = obter_utilizador_por_token(token.strip())
+    except ErroAutenticacao as erro:
+        raise HTTPException(status_code=401, detail=str(erro)) from erro
+    except Exception as erro:
+        print(
+            "Erro ao validar sessão da Biblioteca:",
+            type(erro).__name__,
+            str(erro)[:300],
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível validar a sessão.",
+        ) from erro
 
     if not utilizador["ativo"] or not utilizador["email_confirmado"]:
         raise HTTPException(
@@ -141,22 +146,40 @@ def estado_biblioteca():
 
 @router.get("/materiais")
 def listar_materiais(
-    limite: int = Query(default=50, ge=1, le=100)
+    limite: int = Query(default=50, ge=1, le=100),
+    authorization: str | None = Header(default=None),
 ):
     """Lista materiais escolares ativos."""
+    utilizador_autenticado(authorization)
 
-    return {
-        "materiais": consultar_tabela(
-            "biblioteca_materiais", limite
+    try:
+        resposta = (
+            obter_cliente_supabase()
+            .table("biblioteca_materiais")
+            .select(
+                "id,titulo,descricao,disciplina,classe,tipo,tipo_material,criado_em"
+            )
+            .eq("ativo", True)
+            .order("criado_em", desc=True)
+            .limit(limite)
+            .execute()
         )
-    }
+        return {"materiais": resposta.data or []}
+    except Exception as erro:
+        print(f"Erro ao consultar materiais: {erro}")
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível consultar os materiais.",
+        ) from erro
 
 
 @router.get("/livros")
 def listar_livros(
-    limite: int = Query(default=50, ge=1, le=100)
+    limite: int = Query(default=50, ge=1, le=100),
+    authorization: str | None = Header(default=None),
 ):
     """Lista livros ativos."""
+    utilizador_autenticado(authorization)
 
     return {
         "livros": consultar_tabela(
@@ -167,9 +190,11 @@ def listar_livros(
 
 @router.get("/videos")
 def listar_videos(
-    limite: int = Query(default=50, ge=1, le=100)
+    limite: int = Query(default=50, ge=1, le=100),
+    authorization: str | None = Header(default=None),
 ):
     """Lista vídeos ativos."""
+    utilizador_autenticado(authorization)
 
     return {
         "videos": consultar_tabela(
@@ -180,9 +205,11 @@ def listar_videos(
 
 @router.get("/jornal")
 def listar_jornal(
-    limite: int = Query(default=50, ge=1, le=100)
+    limite: int = Query(default=50, ge=1, le=100),
+    authorization: str | None = Header(default=None),
 ):
     """Lista apenas publicações do Jornal já publicadas."""
+    utilizador_autenticado(authorization)
 
     registos = consultar_tabela(
         "biblioteca_jornal", limite
@@ -283,8 +310,27 @@ async def publicar_material(
             raise RuntimeError("O Supabase não devolveu o material publicado.")
 
         material_id = registos[0].get("id")
+        if material_id is None:
+            raise RuntimeError("O material publicado não tem identificador.")
+    except Exception as erro:
+        if "caminho" in locals():
+            try:
+                cliente.storage.from_(BUCKET_PDFS).remove([caminho])
+            except Exception as erro_remover:
+                print(
+                    "Erro ao remover PDF sem registo:",
+                    type(erro_remover).__name__,
+                    str(erro_remover)[:300],
+                )
+        print(f"Erro ao publicar material: {erro}")
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível publicar o material.",
+        ) from erro
 
-        if material_id:
+    notificacoes_enviadas = True
+    if material_id:
+        try:
             alunos = listar_alunos_confirmados()
             if alunos:
                 cliente.table("biblioteca_notificacoes").insert([
@@ -298,46 +344,53 @@ async def publicar_material(
                     }
                     for email in alunos
                 ]).execute()
+        except Exception as erro:
+            notificacoes_enviadas = False
+            print(
+                f"Erro ao criar notificações do material {material_id}: "
+                f"{type(erro).__name__}: {str(erro)[:300]}"
+            )
 
-        if material_id:
-            try:
-                paginas = []
-                leitor = PdfReader(BytesIO(conteudo))
-                for indice, pagina in enumerate(leitor.pages, start=1):
-                    texto = pagina.extract_text() or ""
-                    if texto.strip():
-                        paginas.append({
-                            "numero": indice,
-                            "texto": texto.strip(),
-                        })
+    texto_indexado = True
+    if material_id:
+        try:
+            paginas = []
+            leitor = PdfReader(BytesIO(conteudo))
+            for indice, pagina in enumerate(leitor.pages, start=1):
+                texto = pagina.extract_text() or ""
+                if texto.strip():
+                    paginas.append({
+                        "numero": indice,
+                        "texto": texto.strip(),
+                    })
 
-                cliente.table("biblioteca_documentos").insert({
-                    "material_id": material_id,
-                    "titulo": titulo,
-                    "texto_extraido": "\n\n".join(
-                        f"[Página {pagina['numero']}]\n{pagina['texto']}"
-                        for pagina in paginas
-                    ),
-                    "paginas": paginas,
-                    "idioma": "pt",
-                }).execute()
-            except Exception as erro:
-                print(f"Erro ao indexar texto do PDF {material_id}: {erro}")
+            cliente.table("biblioteca_documentos").insert({
+                "material_id": material_id,
+                "titulo": titulo,
+                "texto_extraido": "\n\n".join(
+                    f"[Página {pagina['numero']}]\n{pagina['texto']}"
+                    for pagina in paginas
+                ),
+                "paginas": paginas,
+                "idioma": "pt",
+            }).execute()
+            texto_indexado = bool(paginas)
+        except Exception as erro:
+            texto_indexado = False
+            print(
+                f"Erro ao indexar texto do PDF {material_id}: "
+                f"{type(erro).__name__}: {str(erro)[:300]}"
+            )
 
-        return {
-            "status": "ok",
-            "message": "Material publicado com sucesso.",
-            "material": registos[0],
-        }
-
-    except HTTPException:
-        raise
-    except Exception as erro:
-        print(f"Erro ao publicar material: {erro}")
-        raise HTTPException(
-            status_code=503,
-            detail="Não foi possível publicar o material.",
-        )
+    return {
+        "status": (
+            "ok" if notificacoes_enviadas and texto_indexado else "partial"
+        ),
+        "message": "Material publicado com sucesso.",
+        "notificacoes_enviadas": notificacoes_enviadas,
+        "texto_indexado": texto_indexado,
+        "material": registos[0],
+    }
 
 
 @router.get("/notificacoes")
@@ -473,10 +526,16 @@ def obter_contexto_material(
             raise HTTPException(status_code=404, detail="Texto não indexado.")
 
         documento = registos[0]
+        texto = documento.get("texto_extraido") or ""
+        if not texto.strip():
+            raise HTTPException(
+                status_code=404,
+                detail="O PDF não contém texto extraível para a IA.",
+            )
         return {
             "status": "ok",
             "titulo": documento["titulo"],
-            "texto": documento.get("texto_extraido") or "",
+            "texto": texto,
             "paginas": documento.get("paginas") or [],
         }
     except HTTPException:
