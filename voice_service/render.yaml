@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: mindset-pro-voice
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: VOICE_SERVICE_TOKEN
+        sync: false
+      - key: OPENAI_TRANSCRIPTION_MODEL
+        value: gpt-4o-mini-transcribe
+      - key: OPENAI_SPEECH_MODEL
+        value: gpt-4o-mini-tts
+      - key: OPENAI_SPEECH_VOICE
+        value: coral
