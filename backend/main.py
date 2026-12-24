@@ -1,21 +1,31 @@
 import os
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import time
 from pathlib import Path
 from html import escape
+from urllib.parse import urlencode
 
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, EmailStr, Field
 from google import genai
 
 from backend.supabase_client import obter_cliente_supabase
 from backend.auth_service import (
     ContaJaExiste,
+    ContaSocialSemPerfil,
     EmailNaoConfirmado,
     ErroAutenticacao,
     apagar_conta,
     confirmar_conta,
     criar_conta,
     iniciar_sessao,
+    iniciar_sessao_social,
     obter_utilizador_por_token,
     renovar_sessao,
     terminar_sessao,
@@ -100,6 +110,42 @@ class LoginRequest(BaseModel):
 
 class RefreshRequest(BaseModel):
     refresh_token: str = Field(min_length=1, max_length=4096)
+
+
+class SocialLoginRequest(BaseModel):
+    provider: str = Field(min_length=4, max_length=10)
+    id_token: str = Field(min_length=20, max_length=8192)
+    nonce: str | None = Field(default=None, max_length=256)
+    state: str | None = Field(default=None, max_length=2048)
+    name: str | None = Field(default=None, min_length=2, max_length=100)
+    tipo: str | None = None
+    classe: str | None = Field(default=None, max_length=40)
+
+
+def _criar_estado_apple(nonce: str) -> str:
+    segredo = os.getenv("SOCIAL_AUTH_STATE_SECRET")
+    if not segredo:
+        raise RuntimeError("SOCIAL_AUTH_STATE_SECRET não configurado.")
+    payload = json.dumps({"nonce": nonce, "exp": int(time.time()) + 600}, separators=(",", ":")).encode()
+    corpo = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+    assinatura = hmac.new(segredo.encode(), corpo.encode(), hashlib.sha256).digest()
+    return corpo + "." + base64.urlsafe_b64encode(assinatura).decode().rstrip("=")
+
+
+def _ler_estado_apple(estado: str) -> str:
+    segredo = os.getenv("SOCIAL_AUTH_STATE_SECRET")
+    try:
+        corpo, assinatura = estado.split(".", 1)
+        esperado = hmac.new(segredo.encode(), corpo.encode(), hashlib.sha256).digest()
+        atual = base64.urlsafe_b64decode(assinatura + "=" * (-len(assinatura) % 4))
+        if not hmac.compare_digest(esperado, atual):
+            raise ValueError("invalid signature")
+        dados = json.loads(base64.urlsafe_b64decode(corpo + "=" * (-len(corpo) % 4)))
+        if int(dados["exp"]) < int(time.time()):
+            raise ValueError("expired state")
+        return str(dados["nonce"])
+    except Exception as erro:
+        raise HTTPException(status_code=400, detail="Pedido Apple inválido ou expirado.") from erro
 
 
 # ============================================================
@@ -540,6 +586,110 @@ def obter_utilizador_autenticado(authorization: str | None):
         )
 
     return utilizador
+
+
+@app.get("/auth/apple/start")
+def apple_start():
+    client_id = os.getenv("APPLE_CLIENT_ID")
+    redirect_uri = os.getenv(
+        "APPLE_REDIRECT_URI",
+        "https://mindset-pro.onrender.com/auth/apple/callback",
+    )
+    app_redirect = os.getenv(
+        "APP_AUTH_REDIRECT_URI",
+        "https://mindset-pro.onrender.com/auth/apple/app-callback",
+    )
+    if not client_id:
+        raise HTTPException(status_code=503, detail="O login Apple ainda não está configurado.")
+    nonce = secrets.token_urlsafe(32)
+    state = _criar_estado_apple(nonce)
+    params = urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code id_token",
+        "response_mode": "form_post",
+        "scope": "name email",
+        "state": state,
+        "nonce": nonce,
+    })
+    return {
+        "authorization_url": "https://appleid.apple.com/auth/authorize?" + params,
+        "state": state,
+        "app_redirect_uri": app_redirect,
+    }
+
+
+@app.post("/auth/apple/callback")
+async def apple_callback(request: Request):
+    form = await request.form()
+    state = str(form.get("state") or "")
+    id_token = str(form.get("id_token") or "")
+    _ler_estado_apple(state)
+    if not id_token:
+        raise HTTPException(status_code=400, detail="A Apple não devolveu um token de identidade.")
+    app_redirect = os.getenv(
+        "APP_AUTH_REDIRECT_URI",
+        "https://mindset-pro.onrender.com/auth/apple/app-callback",
+    )
+    return RedirectResponse(
+        app_redirect + "?" + urlencode({"id_token": id_token, "state": state}),
+        status_code=303,
+    )
+
+
+@app.get("/.well-known/assetlinks.json")
+def android_app_links():
+    fingerprints = [value.strip() for value in os.getenv(
+        "ANDROID_APP_SHA256_FINGERPRINTS",
+        "6F:80:36:A6:F3:05:43:81:40:A8:98:76:D3:15:51:34:8B:26:75:FB:83:69:3C:83:A0:2D:66:EA:D5:E4:AB:62",
+    ).split(",") if value.strip()]
+    return JSONResponse([{
+        "relation": ["delegate_permission/common.handle_all_urls"],
+        "target": {
+            "namespace": "android_app",
+            "package_name": "org.mindsetpro.mobile",
+            "sha256_cert_fingerprints": fingerprints,
+        },
+    }])
+
+
+@app.post("/auth/social")
+def social_login(request: SocialLoginRequest):
+    provider = request.provider.strip().lower()
+    if provider not in {"google", "apple"}:
+        raise HTTPException(status_code=400, detail="Provedor de autenticação inválido.")
+    if provider == "apple":
+        if not request.state:
+            raise HTTPException(status_code=400, detail="Estado Apple em falta.")
+        nonce = _ler_estado_apple(request.state)
+    else:
+        nonce = request.nonce
+
+    tipo = request.tipo.strip().upper() if request.tipo else None
+    if tipo and tipo not in {"ALUNO", "ALUNO DA COMISSÃO"}:
+        raise HTTPException(status_code=400, detail="Tipo de conta inválido.")
+    classe = request.classe.strip() if request.classe else None
+    if classe and classe not in {f"{n}ª classe" for n in range(7, 12)}:
+        raise HTTPException(status_code=400, detail="Classe inválida.")
+
+    try:
+        return iniciar_sessao_social(
+            provider=provider,
+            id_token=request.id_token,
+            nonce=nonce,
+            nome=request.name,
+            tipo=tipo,
+            classe=classe,
+        )
+    except ContaSocialSemPerfil as erro:
+        raise HTTPException(status_code=409, detail="social_profile_required") from erro
+    except EmailNaoConfirmado as erro:
+        raise HTTPException(status_code=403, detail="Confirma primeiro o email da conta do provedor.") from erro
+    except ErroAutenticacao as erro:
+        raise HTTPException(status_code=401, detail=str(erro)) from erro
+    except Exception as erro:
+        print("ERRO LOGIN SOCIAL:", type(erro).__name__, str(erro)[:300])
+        raise HTTPException(status_code=503, detail="Não foi possível iniciar sessão com este provedor.") from erro
 
 
 @app.post("/login")

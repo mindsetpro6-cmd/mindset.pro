@@ -207,6 +207,52 @@ def iniciar_sessao(email, password):
     return _dados_sessao(resposta)
 
 
+def iniciar_sessao_social(provider, id_token, nonce=None, nome=None, tipo=None, classe=None):
+    """Exchange a provider ID token for the same Supabase-backed app session."""
+    credentials = {"provider": provider, "token": id_token}
+    if nonce:
+        credentials["nonce"] = nonce
+    try:
+        resposta = _cliente_auth().auth.sign_in_with_id_token(credentials)
+    except Exception as erro:
+        raise ErroAutenticacao("Não foi possível validar a conta Google/Apple.") from erro
+
+    utilizador = _obter_utilizador_auth(resposta)
+    try:
+        perfil = _perfil_utilizador(utilizador.id)
+    except ErroAutenticacao:
+        perfil = None
+
+    if perfil is None:
+        if not tipo or not classe:
+            raise ContaSocialSemPerfil
+        metadata = getattr(utilizador, "user_metadata", None) or {}
+        email = getattr(utilizador, "email", None)
+        if not email:
+            raise ErroAutenticacao("O provedor não devolveu um email para esta conta.")
+        nome_perfil = (nome or metadata.get("name") or metadata.get("full_name") or email.split("@")[0]).strip()
+        if len(nome_perfil) < 2:
+            nome_perfil = email.split("@")[0]
+        confirmado = bool(getattr(utilizador, "email_confirmed_at", None))
+        if not confirmado:
+            raise EmailNaoConfirmado
+        obter_cliente_supabase().table("mindset_perfis").upsert({
+            "id": utilizador.id,
+            "nome": nome_perfil[:100],
+            "email": email.strip().lower(),
+            "tipo": tipo,
+            "classe": classe,
+            "ativo": True,
+            "email_confirmado": True,
+        }, on_conflict="id").execute()
+
+    return _dados_sessao(resposta)
+
+
+class ContaSocialSemPerfil(ErroAutenticacao):
+    pass
+
+
 def renovar_sessao(refresh_token):
     try:
         resposta = _cliente_auth().auth.refresh_session(refresh_token)
