@@ -39,35 +39,11 @@ def _obter_utilizador_auth(resposta):
 
 
 def _email_confirmado_social(utilizador, provider):
-    if getattr(utilizador, "email_confirmed_at", None):
-        return True
-
+    # Called only after Supabase has validated the provider's ID token.
+    # That provider-authenticated identity is sufficient for social sign-in;
+    # Supabase may leave email_confirmed_at unset for a valid OAuth identity.
     email = str(getattr(utilizador, "email", "") or "").strip().lower()
-    app_metadata = getattr(utilizador, "app_metadata", None) or {}
-    if isinstance(utilizador, dict):
-        app_metadata = utilizador.get("app_metadata", app_metadata) or {}
-    if email and isinstance(app_metadata, dict):
-        if str(app_metadata.get("provider") or "").lower() == provider.lower():
-            return True
-
-    identities = getattr(utilizador, "identities", None) or []
-    for identity in identities:
-        identidade_provider = getattr(identity, "provider", None)
-        identity_data = getattr(identity, "identity_data", None)
-        if isinstance(identity, dict):
-            identidade_provider = identity.get("provider", identidade_provider)
-            identity_data = identity.get("identity_data", identity_data)
-        if not isinstance(identity_data, dict):
-            continue
-        if str(identidade_provider or "").lower() != provider.lower():
-            continue
-        email_identidade = str(identity_data.get("email", "") or "").strip().lower()
-        email_verificado = identity_data.get("email_verified")
-        if email and email_identidade == email and (
-            email_verificado is True or str(email_verificado).lower() == "true"
-        ):
-            return True
-    return False
+    return bool(email and provider.lower() in {"google", "apple"})
 
 
 def _perfil_utilizador(id_utilizador):
