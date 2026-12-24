@@ -43,6 +43,13 @@ def _email_confirmado_social(utilizador, provider):
         return True
 
     email = str(getattr(utilizador, "email", "") or "").strip().lower()
+    app_metadata = getattr(utilizador, "app_metadata", None) or {}
+    if isinstance(utilizador, dict):
+        app_metadata = utilizador.get("app_metadata", app_metadata) or {}
+    if email and isinstance(app_metadata, dict):
+        if str(app_metadata.get("provider") or "").lower() == provider.lower():
+            return True
+
     identities = getattr(utilizador, "identities", None) or []
     for identity in identities:
         identidade_provider = getattr(identity, "provider", None)
@@ -248,6 +255,13 @@ def iniciar_sessao_social(provider, id_token, nonce=None, nome=None, tipo=None, 
     except ErroAutenticacao:
         perfil = None
 
+    email_social_confirmado = _email_confirmado_social(utilizador, provider)
+    if perfil and not perfil.get("email_confirmado") and email_social_confirmado:
+        obter_cliente_supabase().table("mindset_perfis").update({
+            "email_confirmado": True,
+        }).eq("id", utilizador.id).execute()
+        perfil = _perfil_utilizador(utilizador.id)
+
     if perfil is None:
         if not tipo or not classe:
             raise ContaSocialSemPerfil
@@ -258,8 +272,7 @@ def iniciar_sessao_social(provider, id_token, nonce=None, nome=None, tipo=None, 
         nome_perfil = (nome or metadata.get("name") or metadata.get("full_name") or email.split("@")[0]).strip()
         if len(nome_perfil) < 2:
             nome_perfil = email.split("@")[0]
-        confirmado = _email_confirmado_social(utilizador, provider)
-        if not confirmado:
+        if not email_social_confirmado:
             raise EmailNaoConfirmado
         obter_cliente_supabase().table("mindset_perfis").upsert({
             "id": utilizador.id,
