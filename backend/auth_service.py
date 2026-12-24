@@ -38,6 +38,31 @@ def _obter_utilizador_auth(resposta):
     return utilizador
 
 
+def _email_confirmado_social(utilizador, provider):
+    if getattr(utilizador, "email_confirmed_at", None):
+        return True
+
+    email = str(getattr(utilizador, "email", "") or "").strip().lower()
+    identities = getattr(utilizador, "identities", None) or []
+    for identity in identities:
+        identidade_provider = getattr(identity, "provider", None)
+        identity_data = getattr(identity, "identity_data", None)
+        if isinstance(identity, dict):
+            identidade_provider = identity.get("provider", identidade_provider)
+            identity_data = identity.get("identity_data", identity_data)
+        if not isinstance(identity_data, dict):
+            continue
+        if str(identidade_provider or "").lower() != provider.lower():
+            continue
+        email_identidade = str(identity_data.get("email", "") or "").strip().lower()
+        email_verificado = identity_data.get("email_verified")
+        if email and email_identidade == email and (
+            email_verificado is True or str(email_verificado).lower() == "true"
+        ):
+            return True
+    return False
+
+
 def _perfil_utilizador(id_utilizador):
     resposta = (
         obter_cliente_supabase()
@@ -233,7 +258,7 @@ def iniciar_sessao_social(provider, id_token, nonce=None, nome=None, tipo=None, 
         nome_perfil = (nome or metadata.get("name") or metadata.get("full_name") or email.split("@")[0]).strip()
         if len(nome_perfil) < 2:
             nome_perfil = email.split("@")[0]
-        confirmado = bool(getattr(utilizador, "email_confirmed_at", None))
+        confirmado = _email_confirmado_social(utilizador, provider)
         if not confirmado:
             raise EmailNaoConfirmado
         obter_cliente_supabase().table("mindset_perfis").upsert({

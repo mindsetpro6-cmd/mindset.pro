@@ -48,6 +48,46 @@ class SupabaseAuthTests(unittest.TestCase):
             resultado = iniciar_sessao_social("google", "id-token", tipo="ALUNO", classe="10ª classe")
         self.assertEqual(resultado["access_token"], "access")
 
+    def test_novo_perfil_google_usa_confirmacao_da_identidade_validada(self):
+        utilizador = SimpleNamespace(
+            id="uuid-google",
+            email="google@gmail.com",
+            email_confirmed_at=None,
+            identities=[SimpleNamespace(
+                provider="google",
+                identity_data={"email": "google@gmail.com", "email_verified": True},
+            )],
+            user_metadata={"name": "Google User"},
+        )
+        resposta = SimpleNamespace(user=utilizador, session=object())
+        auth = SimpleNamespace(sign_in_with_id_token=lambda credentials: resposta)
+        table = SimpleNamespace(upsert=lambda *args, **kwargs: SimpleNamespace(execute=lambda: None))
+        data_client = SimpleNamespace(table=lambda _name: table)
+        sessao = {"status": "ok", "access_token": "access", "refresh_token": "refresh"}
+        with patch("backend.auth_service._cliente_auth", return_value=SimpleNamespace(auth=auth)), \
+             patch("backend.auth_service._perfil_utilizador", side_effect=ErroAutenticacao("missing")), \
+             patch("backend.auth_service.obter_cliente_supabase", return_value=data_client), \
+             patch("backend.auth_service._dados_sessao", return_value=sessao):
+            resultado = iniciar_sessao_social("google", "id-token", tipo="ALUNO", classe="10ª classe")
+        self.assertEqual(resultado["access_token"], "access")
+
+    def test_novo_perfil_google_rejeita_email_nao_verificado(self):
+        utilizador = SimpleNamespace(
+            id="uuid-google",
+            email="google@gmail.com",
+            email_confirmed_at=None,
+            identities=[SimpleNamespace(
+                provider="google",
+                identity_data={"email": "google@gmail.com", "email_verified": False},
+            )],
+        )
+        resposta = SimpleNamespace(user=utilizador, session=object())
+        auth = SimpleNamespace(sign_in_with_id_token=lambda credentials: resposta)
+        with patch("backend.auth_service._cliente_auth", return_value=SimpleNamespace(auth=auth)), \
+             patch("backend.auth_service._perfil_utilizador", side_effect=ErroAutenticacao("missing")):
+            with self.assertRaises(EmailNaoConfirmado):
+                iniciar_sessao_social("google", "id-token", tipo="ALUNO", classe="10ª classe")
+
     def test_sessao_supabase_devolve_tokens_e_perfil(self):
         perfil = {
             "id": "uuid-aluno",
